@@ -1,6 +1,6 @@
 <h1 align="center">DISKY</h1>
 
-Make sensor monitoring cool again! Apollo 8 made the first crewed lunar orbit in 1968, and Apollo 11 made the first crewed lunar landing in 1969.DISKY is a portable Windows hardware monitor with sensor reports, saved groups, and CSV logging - featuring design inspired by the Apollo command module's DSKY (Display and Keyboard). Astronauts used its keypad to talk to the guidance computer, its lamps to check status, and its display to read navigation data. 
+Make sensor monitoring cool again! Apollo 8 made the first crewed lunar orbit in 1968, and Apollo 11 made the first crewed lunar landing in 1969. "DISKY" is a portable Windows hardware monitor with sensor reports, saved groups, and CSV logging - featuring design inspired by the Apollo command module's DSKY (Display and Keyboard). Astronauts used its keypad to talk to the guidance computer, its lamps to check status, and its display to read navigation data. 
 
 <p align="center">
   <img src="media/screenshots/disky.png" alt="DISKY showing sample CPU, GPU, RAM, and VRAM readings">
