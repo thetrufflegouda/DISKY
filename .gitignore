@@ -1,0 +1,17 @@
+[Bb]in/
+[Oo]bj/
+.vs/
+artifacts/
+dist/
+*.user
+*.suo
+*.bak
+*.log
+*.csv
+*.zip
+*.pending
+settings.json
+.env
+.env.*
+Desktop.ini
+Thumbs.db
