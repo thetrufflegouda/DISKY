@@ -64,7 +64,7 @@ internal static class ReviewCheck
                 screen.ReviewPage.Lines.Any(line => line.Value == "51 °C"),
                 "CRNT did not return to current readings.");
             VerifyNumericRanges();
-            VerifyMemoryChoices();
+            VerifySensorChoices();
             VerifyReadoutFormatting();
 
             var arrow = Key("▼");
@@ -246,7 +246,7 @@ internal static class ReviewCheck
             Require(store.Load().Mixes.All(mix => mix.Title != "Flight Prep"), "The confirmed group deletion did not persist.");
             VerifyReordering(prefix);
             File.WriteAllText(prefix + "-checks.txt",
-                "Window shape, resizing and maximize prevention; sensor navigation, paging and mute; group naming, saving, reordering and reload; all-sensor CSV precision; numeric ranges and missing samples; separate RAM and VRAM capacity and percentage choices; GiB/MB switching in saved and standard reports; comma-free readouts across locales; unavailable Ryzen readings.");
+                "Window shape, resizing and maximize prevention; sensor navigation, paging and mute; group naming, saving, reordering and reload; all-sensor CSV precision; numeric ranges and missing samples; separate RAM and VRAM capacity and percentage choices; drive labels across reports; GiB/MB switching in saved and standard reports; comma-free readouts across locales; unavailable Ryzen readings.");
             return 0;
         }
         catch (Exception error)
@@ -400,7 +400,7 @@ internal static class ReviewCheck
         Require(screen.ReviewPage.Lines[index].Value == "11 / 12 GiB", "A second click did not restore GiB.");
     }
 
-    private static void VerifyMemoryChoices()
+    private static void VerifySensorChoices()
     {
         var data = new SensorCatalog();
         data.Update(Study.Sections);
@@ -412,7 +412,12 @@ internal static class ReviewCheck
         string[] choices = ["RAM (GiB)", "RAM (%)", "VRAM (GiB)", "VRAM (%)"];
         Require(choices.All(label => editor.Lines.Count(line => line.Label == label) == 1),
             "RAM and VRAM capacity and percentage were not offered separately.");
-        foreach (var label in choices)
+        (string Label, string Value)[] drives = [("C: free", "1160 / 3726 GiB"), ("D: free", "475 / 3601 GiB"),
+            ("C: read", "0.0 MiB/s"), ("C: write", "1.5 MiB/s"), ("System SSD", "41 °C")];
+        var driveChoices = drives.Select(reading => $"DRIVES {reading.Label}");
+        Require(driveChoices.All(label => editor.Lines.Count(line => line.Label == label) == 1),
+            "The drive choices did not identify their device in the picker.");
+        foreach (var label in choices.Concat(driveChoices))
         {
             int index = editor.Lines.ToList().FindIndex(line => line.Label == label);
             if (editor.Lines[index].Checked != true)
@@ -425,6 +430,12 @@ internal static class ReviewCheck
             saved.Lines.Any(line => line.Label == "VRAM" && line.Value == "11 / 12 GiB") &&
             saved.Lines.Any(line => line.Label == "VRAM %" && line.Value == "91 %"),
             "The four independently selected memory readings did not appear in the saved report.");
+        navigation.Activate(PanelAction.All, capacity);
+        var all = navigation.Present(capacity, "");
+        foreach (var report in new[] { saved, all })
+            Require(drives.All(reading => report.Lines.Any(line => line.Label == reading.Label && line.Value == reading.Value)) &&
+                report.Lines.All(line => !line.Label.StartsWith("DRIVES ", StringComparison.Ordinal)),
+                "A drive reading did not retain its own label and value without the device prefix.");
 
         data.Update([new("RAM", "", [DashboardData.Capacity("Used", 3.25, 16)], 0)]);
         data.Update([new("RAM", "", [DashboardData.Capacity("Used", 5.5, 32)], 0)]);

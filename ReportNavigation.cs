@@ -203,7 +203,7 @@ internal sealed class ReportNavigation
             int pages = Math.Max(1, (rows.Count + capacity - 1) / capacity);
             current.Position = Math.Min(current.Position, pages - 1);
             var lines = rows.Skip(current.Position * capacity).Take(capacity).Select(row =>
-                ReadingLine(row, ReportLabel(report, row))).ToArray();
+                ReadingLine(row, includeDevice: report.Filter?.Signal != row.Device.Signal)).ToArray();
             return new(titleOnGlass, lines.Length == 0 ? [new("No sensors reported")] : lines,
                 pages > 1 ? $"{current.Position + 1} / {pages}" : "", label, AccessibleTitle: report.Title, Mode: Mode);
         }
@@ -237,7 +237,7 @@ internal sealed class ReportNavigation
             current.Position = page;
         int start = page * capacity;
         var lines = rows.Skip(start).Take(capacity).Select((row, index) =>
-            ReadingLine(row, SensorLabel(row, includeDevice: true), !editingOrder) with
+            ReadingLine(row, includeDevice: true, unitToggle: !editingOrder) with
             {
                 Selected = editingOrder && start + index == current.Position,
                 Picked = editingOrder && current.PickedRow is not null && start + index == current.Position
@@ -252,8 +252,9 @@ internal sealed class ReportNavigation
             Mode: editingOrder ? null : Mode, Order: order);
     }
 
-    private ScreenLine ReadingLine(SensorRow row, string label, bool unitToggle = true)
+    private ScreenLine ReadingLine(SensorRow row, bool includeDevice, bool unitToggle = true)
     {
+        string label = SensorLabel(row, includeDevice && row.Device.Signal != Signal.Drives);
         string reading = catalog.ValueFor(row, Mode, capacityInMegabytes.Contains(row.Id));
         return new(label, reading, row.Lamps, FullName(row),
             CapacitySensorId: unitToggle && row.Unit == ReadingUnit.GiB && reading != "—" ? row.Id : null);
@@ -544,13 +545,6 @@ internal sealed class ReportNavigation
         }
         history.Add(current);
         current = new(kind, report);
-    }
-
-    private static string ReportLabel(Report report, SensorRow row)
-    {
-        bool groupedDevice = report.Filter?.Signal == row.Device.Signal ||
-            (report == SensorCatalog.Storage && row.Device.Signal == Signal.Drives);
-        return SensorLabel(row, includeDevice: !groupedDevice);
     }
 
     private static string SensorLabel(SensorRow row, bool includeDevice)
