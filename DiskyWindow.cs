@@ -1,4 +1,5 @@
 using System.Media;
+using System.Runtime.InteropServices;
 
 namespace Disky;
 
@@ -6,6 +7,10 @@ internal sealed class DiskyWindow : Form, IMessageFilter
 {
     private const int NonClientCalcSize = 0x0083;
     internal const int NonClientHitTest = 0x0084;
+    private const int NonClientActivate = 0x0086;
+    private const int NonClientDoubleClick = 0x00A3;
+    private const int SystemCommand = 0x0112;
+    private const int SystemMaximize = 0xF030;
     private readonly SensorCatalog catalog = new();
     private readonly SensorLog sensorLog = new();
     private readonly System.Windows.Forms.Timer? studyLogTimer;
@@ -359,6 +364,23 @@ internal sealed class DiskyWindow : Form, IMessageFilter
 
     protected override Size SizeFromClientSize(Size clientSize) => clientSize;
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        const int nonClientRenderingPolicy = 2;
+        const int renderingDisabled = 1;
+        DwmSetWindowAttribute(Handle, nonClientRenderingPolicy, renderingDisabled, sizeof(int));
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+        {
+            const int borderColor = 34;
+            const int noBorder = unchecked((int)0xFFFFFFFE);
+            DwmSetWindowAttribute(Handle, borderColor, noBorder, sizeof(int));
+        }
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(nint window, int attribute, in int value, int size);
+
     protected override CreateParams CreateParams
     {
         get
@@ -401,6 +423,16 @@ internal sealed class DiskyWindow : Form, IMessageFilter
             message.Result = 0;
             return;
         }
+        if (message.Msg == NonClientDoubleClick ||
+            (message.Msg == SystemCommand && ((int)message.WParam & 0xFFF0) == SystemMaximize))
+        {
+            message.Result = 0;
+            return;
+        }
+        // Let the focus change proceed without repainting a system frame.
+        if (message.Msg == NonClientActivate && WindowState == FormWindowState.Normal)
+            message.LParam = -1;
+
         if (message.Msg == NonClientHitTest && mounted is not null && WindowState == FormWindowState.Normal)
         {
             message.Result = (nint)HitFaceplate(PointToClient(ScreenPoint(message.LParam)), mounted.Frame);

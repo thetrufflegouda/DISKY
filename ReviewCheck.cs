@@ -31,6 +31,7 @@ internal static class ReviewCheck
             VerifyResize(app);
             VerifyControlFit(app, screen);
             VerifyWindowOutline(app, screen);
+            VerifyMaximizeIsDisabled(app);
             Capture(app, prefix + "-compact.png");
 
             var allKeys = Rectangle.Union(Key("Reports").Bounds, Key("MAX").Bounds);
@@ -301,6 +302,23 @@ internal static class ReviewCheck
 
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
+
+    private static void VerifyMaximizeIsDisabled(DiskyWindow window)
+    {
+        const int nonClientDoubleClick = 0x00A3;
+        const int systemCommand = 0x0112;
+        const int maximize = 0xF030;
+        var bounds = window.Bounds;
+        foreach (var hit in new[] { DiskyWindow.WindowHit.Caption, DiskyWindow.WindowHit.Top })
+        {
+            SendMessage(window.Handle, nonClientDoubleClick, (nint)hit, 0);
+            Require(window.WindowState == FormWindowState.Normal && window.Bounds == bounds,
+                $"Double-clicking {hit} changed the window's size or position.");
+        }
+        SendMessage(window.Handle, systemCommand, maximize, 0);
+        Require(window.WindowState == FormWindowState.Normal && window.Bounds == bounds,
+            "A system maximize command made the instrument full screen.");
+    }
 
     private static void VerifyResize(Form app)
     {
