@@ -1,4 +1,5 @@
 using LibreHardwareMonitor.Hardware;
+using System.Globalization;
 using System.Text.Json.Serialization;
 
 namespace Disky;
@@ -38,7 +39,7 @@ internal static class DashboardData
             {
                 sensor.Use(ccd1);
                 sensor.Use(ccd2);
-                metrics.Add(new("CCD 1 / CCD 2", $"{ccd1.Value:0} / {ccd2.Value:0} °C", Components:
+                metrics.Add(new("CCD 1 / CCD 2", $"{Format(ccd1.Value, "0")} / {Format(ccd2.Value, "0")} °C", Components:
                     [Reading("CCD 1", ccd1.Value, "0", "°C"), Reading("CCD 2", ccd2.Value, "0", "°C")]));
             }
             Add(metrics, "Usage", sensor.Take(SensorType.Load, "CPU Total"), "0.0", "%");
@@ -66,7 +67,7 @@ internal static class DashboardData
             AddIfPresent(ram, "Usage", usage, "0.0", "%");
             AddIfPresent(ram, "Memory free", available, "0.0", "GiB");
         }
-        Add(ram, "Data rate", snapshot.MemoryRate, "#,0", "MT/s");
+        Add(ram, "Data rate", snapshot.MemoryRate, "0", "MT/s");
         foreach (var dimm in snapshot.Devices.Where(device => device.Type == HardwareType.Memory && device != memory))
         {
             if (dimm.Name == "Virtual Memory")
@@ -269,7 +270,8 @@ internal static class DashboardData
         };
     }
 
-    private static string Format(double? value, string format) => value?.ToString(format) ?? "—";
+    private static string Format(double? value, string format) =>
+        value?.ToString(format, CultureInfo.InvariantCulture) ?? "—";
     internal static Metric Capacity(string label, double value, double? total = null, string format = "0.0") =>
         total is double size
             ? new(label, $"{Format(value, format)} / {Format(size, format)} GiB", value, Unit: ReadingUnit.GiB, TotalGiB: size)

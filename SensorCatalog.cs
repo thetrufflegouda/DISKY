@@ -1,4 +1,5 @@
 using LibreHardwareMonitor.Hardware;
+using System.Globalization;
 
 namespace Disky;
 
@@ -128,7 +129,7 @@ internal sealed class SensorCatalog
     private static string FormatValue(ReadingUnit unit, double value, double? total, string text, bool megabytes)
     {
         if (unit == ReadingUnit.Percent)
-            return $"{value:0} %";
+            return string.Create(CultureInfo.InvariantCulture, $"{value:0} %");
         if (unit != ReadingUnit.GiB)
             return text;
 
@@ -136,8 +137,8 @@ internal sealed class SensorCatalog
         double factor = megabytes ? megabytesPerGiB : 1;
         string suffix = megabytes ? "MB" : "GiB";
         return total is double capacity
-            ? $"{value * factor:#,0} / {capacity * factor:#,0} {suffix}"
-            : $"{value * factor:#,0} {suffix}";
+            ? string.Create(CultureInfo.InvariantCulture, $"{value * factor:0} / {capacity * factor:0} {suffix}")
+            : string.Create(CultureInfo.InvariantCulture, $"{value * factor:0} {suffix}");
     }
 
     public IReadOnlyList<SensorRow> For(Report report, Preferences preferences)

@@ -29,7 +29,7 @@ internal static class Study
         WithTelemetry(new("Integrated graphics", "Study iGPU", [Percent("Usage", 0),
             new("Core clock", "0.60 GHz", .6)], 1), new("GPU SoC", SensorType.Voltage, .897),
             new("GPU VR SoC", SensorType.Temperature, 28.1)),
-        new("RAM", "", [Capacity("Used", 51.9, 63.2), ramLoad, new("Data rate", "4,800 MT/s", 4800),
+        new("RAM", "", [Capacity("Used", 51.9, 63.2), ramLoad, new("Data rate", "4800 MT/s", 4800),
             Temperature("DIMM #1", 36), Temperature("DIMM #3", 37), Capacity("Memory free", 11.3),
             Percent("Virtual load", 54)], 0),
         WithTelemetry(new("Motherboard", "", [new("Vcore", "1.160 V", 1.16), new("+3.3V", "3.344 V", 3.344),

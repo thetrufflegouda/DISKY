@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace Disky;
@@ -37,8 +38,9 @@ internal static class ReviewCheck
             VerifyCapacityClick(app, screen, prefix);
             Key("DRIVES").PerformClick();
             screen.ActivateAt(new(screen.Width / 2, 60 * app.DeviceDpi / 96));
-            Require(screen.ReviewPage.Lines[0].Value.EndsWith(" MB", StringComparison.Ordinal),
-                "A capacity entry in a standard report did not switch to MB.");
+            Require(screen.ReviewPage.Lines[0].Value.EndsWith(" MB", StringComparison.Ordinal) &&
+                !screen.ReviewPage.Lines[0].Value.Contains(','),
+                "A capacity entry in a standard report did not switch to ungrouped MB.");
             Capture(app, prefix + "-drive-mb.png");
             Key("Home").PerformClick();
 
@@ -63,6 +65,7 @@ internal static class ReviewCheck
                 "CRNT did not return to current readings.");
             VerifyNumericRanges();
             VerifyMemoryChoices();
+            VerifyReadoutFormatting();
 
             var arrow = Key("▼");
             var detents = 0;
@@ -243,7 +246,7 @@ internal static class ReviewCheck
             Require(store.Load().Mixes.All(mix => mix.Title != "Flight Prep"), "The confirmed group deletion did not persist.");
             VerifyReordering(prefix);
             File.WriteAllText(prefix + "-checks.txt",
-                "Window shape, resizing and maximize prevention; sensor navigation, paging and mute; group naming, saving, reordering and reload; all-sensor CSV precision; numeric ranges and missing samples; separate RAM and VRAM capacity and percentage choices; GiB/MB switching in saved and standard reports; unavailable Ryzen readings.");
+                "Window shape, resizing and maximize prevention; sensor navigation, paging and mute; group naming, saving, reordering and reload; all-sensor CSV precision; numeric ranges and missing samples; separate RAM and VRAM capacity and percentage choices; GiB/MB switching in saved and standard reports; comma-free readouts across locales; unavailable Ryzen readings.");
             return 0;
         }
         catch (Exception error)
@@ -389,7 +392,7 @@ internal static class ReviewCheck
             SendMessage(screen.Handle, 0x0202, 0, packed);
         }
         Click();
-        Require(screen.ReviewPage.Lines[index].Value == "11,704 / 12,885 MB" &&
+        Require(screen.ReviewPage.Lines[index].Value == "11704 / 12885 MB" &&
             screen.ReviewPage.Lines.Any(line => line.Label == "RAM Used %" && line.Value == "82 %"),
             "Clicking VRAM did not convert its unrounded sample to MB independently of RAM.");
         Capture(window, prefix + "-mb.png");
@@ -426,7 +429,7 @@ internal static class ReviewCheck
         data.Update([new("RAM", "", [DashboardData.Capacity("Used", 3.25, 16)], 0)]);
         data.Update([new("RAM", "", [DashboardData.Capacity("Used", 5.5, 32)], 0)]);
         var row = data.Rows.Single();
-        Require(data.ValueFor(row, ValueMode.Minimum, megabytes: true) == "3,490 / 17,180 MB",
+        Require(data.ValueFor(row, ValueMode.Minimum, megabytes: true) == "3490 / 17180 MB",
             "Changing capacity replaced the total paired with an earlier observation.");
 
         var cpu = new Device("AMD Ryzen test", LibreHardwareMonitor.Hardware.HardwareType.Cpu,
@@ -437,6 +440,32 @@ internal static class ReviewCheck
         Require(sample[0].Metrics.Where(metric => metric.Label is "Temperature" or "Package power" or "Effective clock")
                 .All(metric => metric.Value == "—"),
             "The failed Ryzen sensor read appeared as a real zero.");
+    }
+
+    private static void VerifyReadoutFormatting()
+    {
+        var originalCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
+            var data = new SensorCatalog();
+            data.Update(DashboardData.Build(new(DateTime.Now, [], [new("C:", 1160, 3726, 1.25, null)],
+                4800, [], 1200.25, null)));
+
+            var rate = data.Rows.Single(row => row.Label == "Data rate");
+            var download = data.Rows.Single(row => row.Label == "Download");
+            var capacity = data.Rows.Single(row => row.Label == "C: free");
+            foreach (var mode in Enum.GetValues<ValueMode>())
+                Require(data.ValueFor(rate, mode) == "4800 MT/s" &&
+                    data.ValueFor(download, mode) == "1200.25 Mbps" &&
+                    data.ValueFor(capacity, mode) == "1160 / 3726 GiB" &&
+                    data.ValueFor(capacity, mode, megabytes: true) == "1245541 / 4000762 MB",
+                    "A readout used digit grouping or a locale-specific decimal mark.");
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
     }
 
     private static void VerifyControlFit(DiskyWindow app, GlassDisplay screen)
