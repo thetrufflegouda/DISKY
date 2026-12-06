@@ -27,20 +27,28 @@ internal static class ReviewCheck
                 screen.ReviewPage.Lines.Select(line => line.Label).SequenceEqual(groupsLabels),
                 "DFLT GROUP did not open with the six default sensors in order.");
             Require(screen.ReviewPage.Lines.Any(line => line.Label == "VRAM" &&
-                line.Value == "10.9 / 12.0 GiB · 91%"), "VRAM must keep the full reading and the compact label.");
+                line.Value == "11 / 12 GiB") && screen.ReviewPage.Lines.Any(line => line.Label == "RAM Used %" && line.Value == "82 %"),
+                "The home group did not round memory capacity and percentage independently.");
             VerifyResize(app);
             VerifyControlFit(app, screen);
             VerifyWindowOutline(app, screen);
             VerifyMaximizeIsDisabled(app);
             Capture(app, prefix + "-compact.png");
+            VerifyCapacityClick(app, screen, prefix);
+            Key("DRIVES").PerformClick();
+            screen.ActivateAt(new(screen.Width / 2, 60 * app.DeviceDpi / 96));
+            Require(screen.ReviewPage.Lines[0].Value.EndsWith(" MB", StringComparison.Ordinal),
+                "A capacity entry in a standard report did not switch to MB.");
+            Capture(app, prefix + "-drive-mb.png");
+            Key("Home").PerformClick();
 
             var allKeys = Rectangle.Union(Key("Reports").Bounds, Key("MAX").Bounds);
             Require(Math.Abs(allKeys.Left + allKeys.Right - app.ClientSize.Width) <= 12,
                 "The main keypad and the value keys did not share a centered footprint.");
             Key("MIN").PerformClick();
             Require(screen.ReviewPage.Mode == ValueMode.Minimum &&
-                screen.ReviewPage.Lines.Any(line => line.Label == "VRAM" && line.Value == "7.2 / 12.0 GiB · 60%"),
-                "The minimum VRAM reading did not keep the original sample and associated percentage.");
+                screen.ReviewPage.Lines.Any(line => line.Label == "VRAM" && line.Value == "7 / 12 GiB"),
+                "The minimum VRAM reading did not preserve the sample's capacity pair.");
             Require(screen.ReviewPage.Lines.Any(line => line.Label == "CPU Temp" && line.Value == "43 °C"),
                 "The minimum CPU temperature did not round up to the nearest degree.");
             Settle();
@@ -54,6 +62,7 @@ internal static class ReviewCheck
                 screen.ReviewPage.Lines.Any(line => line.Value == "51 °C"),
                 "CRNT did not return to current readings.");
             VerifyNumericRanges();
+            VerifyMemoryChoices();
 
             var arrow = Key("▼");
             var detents = 0;
@@ -177,6 +186,7 @@ internal static class ReviewCheck
             var log = File.ReadAllLines(logPath);
             Require(log.Length == count * 2 + 1 && log[0].StartsWith("Timestamp UTC,") &&
                 log.Any(line => line.Contains("\"VRAM used\",10.9,", StringComparison.Ordinal)) &&
+                log.Any(line => line.Contains("\"Memory load\",90.833", StringComparison.Ordinal)) &&
                 log.Any(line => line.Contains("\"Network\",", StringComparison.Ordinal)) &&
                 log.Any(line => line.Contains("\"Fan 1\",904,", StringComparison.Ordinal)),
                 "The CSV did not record two full current sensor samples.");
@@ -203,7 +213,9 @@ internal static class ReviewCheck
             Require(screen.ReviewPage.Title == Mix.DefaultTitle && screen.ReviewPage.Lines[0].Label == "Save group",
                 "DFLT GROUP did not open for editing from its home readout.");
             arrow.PerformClick();
+            arrow.PerformClick();
             Key("Select").PerformClick();
+            Key("▲").PerformClick();
             Key("▲").PerformClick();
             Key("Select").PerformClick();
             Require(screen.ReviewPage.Lines.Select(line => line.Label).SequenceEqual(groupsLabels[1..]),
@@ -229,8 +241,9 @@ internal static class ReviewCheck
             arrow.PerformClick();
             Key("Select").PerformClick();
             Require(store.Load().Mixes.All(mix => mix.Title != "Flight Prep"), "The confirmed group deletion did not persist.");
+            VerifyReordering(prefix);
             File.WriteAllText(prefix + "-checks.txt",
-                "Shaped window, normal stacking and native drag/resize targets; DFLT GROUP startup, edit and reload; direct group menu and activate, edit and delete actions; all-sensor CSV start and stop; expanded voltage lamp; VRAM; centered keypad; current, minimum and maximum modes; numeric ranges and missing samples; minimum width; aspect ratio; tactile controls and mute; lamp shortcuts; screen labels and pointer navigation; All paging; in-glass group naming and save.");
+                "Window shape, resizing and maximize prevention; sensor navigation, paging and mute; group naming, saving, reordering and reload; all-sensor CSV precision; numeric ranges and missing samples; separate RAM and VRAM capacity and percentage choices; GiB/MB switching in saved and standard reports; unavailable Ryzen readings.");
             return 0;
         }
         catch (Exception error)
@@ -240,16 +253,190 @@ internal static class ReviewCheck
         }
     }
 
+    private static void VerifyReordering(string prefix)
+    {
+        const int buttonDown = 0x0201, buttonUp = 0x0202, mouseMove = 0x0200;
+        var catalog = new SensorCatalog();
+        catalog.Update(Study.Sections);
+        var settingsPath = prefix + "-order-settings";
+        var store = new PreferenceStore(settingsPath);
+        var group = new Mix("reorder", "Flight order", catalog.Rows.Take(12).Select(row => row.Id).ToList());
+        Require(store.Save(new() { Home = group.Id, Muted = true, Mixes = [catalog.DefaultMix(), group] }),
+            "The reorder fixture could not be saved.");
+
+        using var app = new DiskyWindow(store);
+        Study.Load(app);
+        app.Show();
+        Settle();
+        var screen = app.Controls.OfType<GlassDisplay>().Single();
+        void Key(string name) => app.Controls.OfType<InstrumentKey>().Single(key => key.Text == name).PerformClick();
+        List<string> SavedOrder() => store.Load().Mixes.Single(mix => mix.Id == group.Id).Sensors;
+        Point Row(int index)
+        {
+            float scale = app.DeviceDpi / 96f;
+            float height = Math.Min(44 * scale, (screen.Height - 61 * scale) / screen.LinesPerColumn);
+            return new(screen.Width / 2, (int)(44 * scale + (index + .5f) * height));
+        }
+        void Mouse(int message, Point point, int button = 0) =>
+            SendMessage(screen.Handle, message, button, (ushort)point.X | (ushort)point.Y << 16);
+        void Drag(int from, Point to)
+        {
+            Mouse(buttonDown, Row(from), 1);
+            Mouse(mouseMove, to, 1);
+            Mouse(buttonUp, to);
+        }
+
+        var expected = group.Sensors.ToList();
+        void Move(int from, int to)
+        {
+            var id = expected[from];
+            expected.RemoveAt(from);
+            expected.Insert(to, id);
+        }
+
+        Drag(0, Row(2));
+        Move(0, 2);
+        Require(SavedOrder().SequenceEqual(expected), "Dragging a live group row did not save its new order.");
+        Drag(0, new(-10, Row(2).Y));
+        Require(SavedOrder().SequenceEqual(expected), "Dropping outside the glass changed the group.");
+
+        Mouse(buttonDown, Row(0), 1);
+        Mouse(mouseMove, Row(1), 1);
+        Require(Wheel(app, screen, screen.PointToScreen(Row(1)), -120) && screen.ReviewPage.Order?.Page == 1,
+            "The wheel did not turn the page during a drag.");
+        Mouse(buttonUp, Row(1));
+        Move(0, screen.Capacity + 1);
+        Require(SavedOrder().SequenceEqual(expected), "A drop onto the next page did not save its new order.");
+        Key("Home");
+        Mouse(buttonDown, Row(0), 1);
+        Mouse(mouseMove, new(screen.Width / 2, screen.Height - 9), 1);
+        for (int step = 0; step < 6 && screen.ReviewPage.Order?.Page == 0; step++)
+            Settle();
+        Require(screen.ReviewPage.Order?.Page == 1, "Holding a drag at the bottom edge did not page forward.");
+        Mouse(buttonUp, new(-10, Row(0).Y));
+        Require(SavedOrder().SequenceEqual(expected), "Edge paging saved an unfinished drag.");
+
+        Key("Menu");
+        Key("▼");
+        Key("▼");
+        Key("Select");
+        Key("▼");
+        Key("Select");
+        Key("▼");
+        Require(screen.ReviewPage.Lines[1].Label == "Reorder", "The saved group editor did not offer reordering.");
+        Key("Select");
+        Require(screen.ReviewPage.Title == "Reorder", "Reorder did not open from the saved group editor.");
+        Key("Select");
+        Key("▼");
+        Require(screen.ReviewPage.Lines[1].Picked && SavedOrder().SequenceEqual(expected),
+            "Moving a picked row changed the saved order before placement.");
+        Key("Back");
+        Require(screen.ReviewPage.Lines[0].Selected && !screen.ReviewPage.Lines[0].Picked && SavedOrder().SequenceEqual(expected),
+            "Back did not cancel the keypad move.");
+        Key("Select");
+        Key("▼");
+        Capture(app, prefix + "-reorder.png");
+        Key("Select");
+        Move(0, 1);
+        Require(SavedOrder().SequenceEqual(expected), "Placing a keypad row did not save its position.");
+        Drag(2, Row(0));
+        Move(2, 0);
+        Require(SavedOrder().SequenceEqual(expected), "Dragging in the reorder editor did not save.");
+
+        using (File.Open(Path.Combine(settingsPath, "settings.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Drag(0, Row(1));
+            Require(screen.ReviewPage.Notice == "Settings could not be saved",
+                "A failed move did not report its save error.");
+        }
+        Require(SavedOrder().SequenceEqual(expected), "A failed move changed the persisted order.");
+        Drag(0, Row(1));
+        Move(0, 1);
+        Key("Back");
+        Key("Select");
+        Require(SavedOrder().SequenceEqual(expected), "Saving the editor overwrote an autosaved order.");
+
+        using var reopened = new DiskyWindow(store);
+        Study.Load(reopened);
+        var restored = reopened.Controls.OfType<GlassDisplay>().Single().ReviewPage;
+        Require(restored.Title == group.Title && restored.Lines.Select(line => line.Label)
+                .SequenceEqual(screen.ReviewPage.Lines.Select(line => line.Label)),
+            "The group did not reopen in the autosaved order.");
+    }
+
     private static void VerifyNumericRanges()
     {
         var data = new SensorCatalog();
-        data.Update([new("CPU", "Study CPU", [new("Usage", "10.0 %", 10)], 0)]);
-        data.Update([new("CPU", "Study CPU", [new("Usage", "9.0 %", 9)], 0)]);
-        data.Update([new("CPU", "Study CPU", [new("Usage", "—")], 0)]);
+        data.Update([new("CPU", "Study CPU", [DashboardData.Percent("Usage", 10)], 0)]);
+        data.Update([new("CPU", "Study CPU", [DashboardData.Percent("Usage", 9)], 0)]);
+        data.Update([new("CPU", "Study CPU", [new("Usage", "—", Unit: ReadingUnit.Percent)], 0)]);
         var reading = data.Rows.Single();
-        Require(data.ValueFor(reading, ValueMode.Minimum) == "9.0 %" &&
-            data.ValueFor(reading, ValueMode.Maximum) == "10.0 %" && data.ValueFor(reading, ValueMode.Current) == "—",
+        Require(data.ValueFor(reading, ValueMode.Minimum) == "9 %" &&
+            data.ValueFor(reading, ValueMode.Maximum) == "10 %" && data.ValueFor(reading, ValueMode.Current) == "—",
             "The extrema did not compare numeric readings or ignored a missing-value boundary.");
+    }
+
+    private static void VerifyCapacityClick(DiskyWindow window, GlassDisplay screen, string prefix)
+    {
+        int index = screen.ReviewPage.Lines.ToList().FindIndex(line => line.Label == "VRAM");
+        float scale = window.DeviceDpi / 96f;
+        float rowHeight = Math.Min(44 * scale, (screen.Height - 61 * scale) / screen.LinesPerColumn);
+        var point = new Point(screen.Width / 2, (int)(44 * scale + (index + .5f) * rowHeight));
+        int packed = (ushort)point.X | (ushort)point.Y << 16;
+        void Click()
+        {
+            SendMessage(screen.Handle, 0x0201, 1, packed);
+            SendMessage(screen.Handle, 0x0202, 0, packed);
+        }
+        Click();
+        Require(screen.ReviewPage.Lines[index].Value == "11,704 / 12,885 MB" &&
+            screen.ReviewPage.Lines.Any(line => line.Label == "RAM Used %" && line.Value == "82 %"),
+            "Clicking VRAM did not convert its unrounded sample to MB independently of RAM.");
+        Capture(window, prefix + "-mb.png");
+        Click();
+        Require(screen.ReviewPage.Lines[index].Value == "11 / 12 GiB", "A second click did not restore GiB.");
+    }
+
+    private static void VerifyMemoryChoices()
+    {
+        var data = new SensorCatalog();
+        data.Update(Study.Sections);
+        var navigation = new ReportNavigation(data, new PreferenceStore(null), () => { });
+        navigation.InitializeHome();
+        const int capacity = 256;
+        navigation.Activate(PanelAction.Select, capacity);
+        var editor = navigation.Present(capacity, "");
+        string[] choices = ["RAM (GiB)", "RAM (%)", "VRAM (GiB)", "VRAM (%)"];
+        Require(choices.All(label => editor.Lines.Count(line => line.Label == label) == 1),
+            "RAM and VRAM capacity and percentage were not offered separately.");
+        foreach (var label in choices)
+        {
+            int index = editor.Lines.ToList().FindIndex(line => line.Label == label);
+            if (editor.Lines[index].Checked != true)
+                navigation.SelectVisible(index, capacity);
+        }
+        navigation.SelectVisible(0, capacity);
+        var saved = navigation.Present(capacity, "");
+        Require(saved.Lines.Any(line => line.Label == "RAM Used" && line.Value == "52 / 63 GiB") &&
+            saved.Lines.Any(line => line.Label == "RAM Used %" && line.Value == "82 %") &&
+            saved.Lines.Any(line => line.Label == "VRAM" && line.Value == "11 / 12 GiB") &&
+            saved.Lines.Any(line => line.Label == "VRAM %" && line.Value == "91 %"),
+            "The four independently selected memory readings did not appear in the saved report.");
+
+        data.Update([new("RAM", "", [DashboardData.Capacity("Used", 3.25, 16)], 0)]);
+        data.Update([new("RAM", "", [DashboardData.Capacity("Used", 5.5, 32)], 0)]);
+        var row = data.Rows.Single();
+        Require(data.ValueFor(row, ValueMode.Minimum, megabytes: true) == "3,490 / 17,180 MB",
+            "Changing capacity replaced the total paired with an earlier observation.");
+
+        var cpu = new Device("AMD Ryzen test", LibreHardwareMonitor.Hardware.HardwareType.Cpu,
+            [new("Core (Tctl/Tdie)", LibreHardwareMonitor.Hardware.SensorType.Temperature, 0),
+             new("Package", LibreHardwareMonitor.Hardware.SensorType.Power, 0),
+             new("Cores (Average Effective)", LibreHardwareMonitor.Hardware.SensorType.Clock, 0)]);
+        var sample = DashboardData.Build(new(DateTime.Now, [cpu], [], null, [], null, null));
+        Require(sample[0].Metrics.Where(metric => metric.Label is "Temperature" or "Package power" or "Effective clock")
+                .All(metric => metric.Value == "—"),
+            "The failed Ryzen sensor read appeared as a real zero.");
     }
 
     private static void VerifyControlFit(DiskyWindow app, GlassDisplay screen)

@@ -26,7 +26,7 @@ internal static class ValueModeCaption
 }
 
 internal sealed record SensorRow(string Id, Filter Device, string Hardware, string Label, string Value, Signal Kind,
-    double? Observed = null, string? Caption = null)
+    double? Observed = null, string? Caption = null, ReadingUnit Unit = ReadingUnit.Native, double? TotalGiB = null)
 {
     public Signal Lamps => Device.Signal | Kind;
 }
@@ -63,7 +63,7 @@ internal sealed class SensorCatalog
 
     public IReadOnlyList<SensorRow> Rows { get; private set; } = [];
     public IReadOnlyList<SensorRow> Available { get; private set; } = [];
-    private sealed record Observation(double Number, string Text);
+    private sealed record Observation(double Number, string Text, double? TotalGiB);
     private sealed record Range(Observation Minimum, Observation Maximum);
 
     private readonly Dictionary<string, SensorRow> known = [];
@@ -103,7 +103,7 @@ internal sealed class SensorCatalog
     {
         if (row.Observed is not double number || !double.IsFinite(number))
             return;
-        var observation = new Observation(number, row.Value);
+        var observation = new Observation(number, row.Value, row.TotalGiB);
         if (!ranges.TryGetValue(row.Id, out var range))
         {
             ranges.Add(row.Id, new(observation, observation));
@@ -115,13 +115,30 @@ internal sealed class SensorCatalog
             ranges[row.Id] = range with { Maximum = observation };
     }
 
-    public string ValueFor(SensorRow row, ValueMode mode) => mode switch
+    public string ValueFor(SensorRow row, ValueMode mode, bool megabytes = false)
     {
-        ValueMode.Current => row.Value,
-        ValueMode.Minimum when ranges.TryGetValue(row.Id, out var range) => range.Minimum.Text,
-        ValueMode.Maximum when ranges.TryGetValue(row.Id, out var range) => range.Maximum.Text,
-        _ => "—"
-    };
+        if (mode == ValueMode.Current)
+            return row.Observed is double number ? FormatValue(row.Unit, number, row.TotalGiB, row.Value, megabytes) : row.Value;
+        if (!ranges.TryGetValue(row.Id, out var range))
+            return "—";
+        var observation = mode == ValueMode.Minimum ? range.Minimum : range.Maximum;
+        return FormatValue(row.Unit, observation.Number, observation.TotalGiB, observation.Text, megabytes);
+    }
+
+    private static string FormatValue(ReadingUnit unit, double value, double? total, string text, bool megabytes)
+    {
+        if (unit == ReadingUnit.Percent)
+            return $"{value:0} %";
+        if (unit != ReadingUnit.GiB)
+            return text;
+
+        const double megabytesPerGiB = 1073.741824;
+        double factor = megabytes ? megabytesPerGiB : 1;
+        string suffix = megabytes ? "MB" : "GiB";
+        return total is double capacity
+            ? $"{value * factor:#,0} / {capacity * factor:#,0} {suffix}"
+            : $"{value * factor:#,0} {suffix}";
+    }
 
     public IReadOnlyList<SensorRow> For(Report report, Preferences preferences)
     {
@@ -140,12 +157,14 @@ internal sealed class SensorCatalog
         }
 
         var mix = preferences.Mixes.FirstOrDefault(item => item.Id == report.Id);
-        if (mix is null)
-            return [];
+        return mix is null ? [] : ForMix(mix);
+    }
 
+    public IReadOnlyList<SensorRow> ForMix(Mix mix)
+    {
         var current = Rows.ToDictionary(row => row.Id);
         return mix.Sensors.Select(id => current.TryGetValue(id, out var row) ? row :
-            known.TryGetValue(id, out row) ? row with { Value = "—" } : RestoreMissing(id)).ToArray();
+            known.TryGetValue(id, out row) ? row with { Value = "—", Observed = null, TotalGiB = null } : RestoreMissing(id)).ToArray();
     }
 
     public Mix DefaultMix()
@@ -166,7 +185,8 @@ internal sealed class SensorCatalog
         int copy = 1;
         while (rows.Any(row => row.Id == id))
             id = identity + label + " #" + ++copy;
-        rows.Add(new(id, filter, name, copy == 1 ? label : $"{label} #{copy}", reading.Value, kind, reading.Observed, reading.Caption));
+        rows.Add(new(id, filter, name, copy == 1 ? label : $"{label} #{copy}", reading.Value, kind,
+            reading.Observed, reading.Caption, reading.Unit, reading.TotalGiB));
     }
 
     private static SensorRow RestoreMissing(string id)
@@ -186,6 +206,8 @@ internal sealed class SensorCatalog
 
     private static Signal Classify(Signal device, Metric metric)
     {
+        if (metric.Label == "Memory load" && device is Signal.Gpu or Signal.Integrated)
+            return Signal.Capacity | Signal.Load;
         if (metric.SourceType is SensorType type)
             return type switch
             {

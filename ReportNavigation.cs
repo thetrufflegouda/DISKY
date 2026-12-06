@@ -1,6 +1,6 @@
 namespace Disky;
 
-internal enum ViewKind { Report, Directory, Settings, ChooseHome, GroupActions, ConfirmDelete, NameMix, EditMix }
+internal enum ViewKind { Report, Directory, Settings, ChooseHome, GroupActions, ConfirmDelete, NameMix, EditMix, ReorderMix }
 internal enum PanelAction { Reports, Up, Select, All, Menu, Down, Back, Home, Sound }
 
 internal sealed class ReportNavigation
@@ -10,6 +10,7 @@ internal sealed class ReportNavigation
         public ViewKind Kind { get; } = kind;
         public Report? Report { get; } = report;
         public int Position { get; set; }
+        public int? PickedRow { get; set; }
     }
 
     private sealed record Choice(ScreenLine Line, Action Action);
@@ -18,6 +19,7 @@ internal sealed class ReportNavigation
     private readonly PreferenceStore store;
     private readonly Action toggleLog;
     private readonly List<View> history = [];
+    private readonly HashSet<string> capacityInMegabytes = [];
     private View current = new(ViewKind.Report);
     private Mix? editing;
     private string notice = "";
@@ -27,6 +29,12 @@ internal sealed class ReportNavigation
     public ValueMode Mode { get; private set; }
 
     public void SetMode(ValueMode mode) => Mode = mode;
+
+    public void ToggleCapacityUnit(string sensorId)
+    {
+        if (!capacityInMegabytes.Remove(sensorId))
+            capacityInMegabytes.Add(sensorId);
+    }
 
     public void UpdateMixName(string text)
     {
@@ -98,6 +106,12 @@ internal sealed class ReportNavigation
                 Navigate(ViewKind.Settings);
                 break;
             case PanelAction.Back:
+                if (current.PickedRow is int picked)
+                {
+                    current.Position = picked;
+                    current.PickedRow = null;
+                    break;
+                }
                 if (current.Kind is ViewKind.NameMix or ViewKind.EditMix)
                     editing = null;
                 if (history.Count > 0)
@@ -119,7 +133,9 @@ internal sealed class ReportNavigation
                 Step(action == PanelAction.Up ? -1 : 1, capacity);
                 break;
             case PanelAction.Select:
-                if (current.Kind == ViewKind.Report)
+                if (current.Kind == ViewKind.ReorderMix)
+                    SelectReorderRow();
+                else if (current.Kind == ViewKind.Report)
                 {
                     if (current.Report is null && Preferences.Mixes.FirstOrDefault(mix => mix.Id == Home().Id) is Mix home)
                         StartEdit(home);
@@ -150,6 +166,13 @@ internal sealed class ReportNavigation
         if (current.Kind == ViewKind.Report || row < 0 || row >= capacity)
             return;
 
+        if (current.Kind == ViewKind.ReorderMix)
+        {
+            if (current.PickedRow is null && ReorderMix() is Mix mix)
+                current.Position = Math.Min(mix.Sensors.Count - 1, current.Position / capacity * capacity + row);
+            return;
+        }
+
         var choices = Choices();
         int index = current.Position / capacity * capacity + row;
         if (index >= choices.Count)
@@ -163,6 +186,11 @@ internal sealed class ReportNavigation
     {
         capacity = Math.Max(1, capacity);
         var label = string.IsNullOrEmpty(notice) ? warning : notice;
+        if (current.Kind == ViewKind.ReorderMix && ReorderMix() is Mix reorder)
+        {
+            var arranged = current.PickedRow is int picked ? WithMovedSensor(reorder, picked, current.Position) : reorder;
+            return PresentGroup(arranged, capacity, label, editingOrder: true);
+        }
         if (current.Kind == ViewKind.Report)
         {
             var (report, rows) = ActiveReport();
@@ -170,10 +198,12 @@ internal sealed class ReportNavigation
             if (!catalog.HasSample)
                 return new(titleOnGlass, [new(warning.Length == 0 ? "Reading sensors…" : warning)],
                     AccessibleTitle: report.Title, Mode: Mode);
+            if (report.Filter is null && SavedMix(report.Id) is Mix mix)
+                return PresentGroup(mix, capacity, label, editingOrder: false, rows);
             int pages = Math.Max(1, (rows.Count + capacity - 1) / capacity);
             current.Position = Math.Min(current.Position, pages - 1);
             var lines = rows.Skip(current.Position * capacity).Take(capacity).Select(row =>
-                new ScreenLine(ReportLabel(report, row), catalog.ValueFor(row, Mode), row.Lamps, FullName(row))).ToArray();
+                ReadingLine(row, ReportLabel(report, row))).ToArray();
             return new(titleOnGlass, lines.Length == 0 ? [new("No sensors reported")] : lines,
                 pages > 1 ? $"{current.Position + 1} / {pages}" : "", label, AccessibleTitle: report.Title, Mode: Mode);
         }
@@ -196,6 +226,37 @@ internal sealed class ReportNavigation
         };
         return new(title, menu, choices.Count > capacity ? $"{current.Position + 1} / {choices.Count}" : "", label,
             Selectable: true, MixName: current.Kind == ViewKind.NameMix ? editing?.Title : null);
+    }
+
+    private ScreenPage PresentGroup(Mix mix, int capacity, string label, bool editingOrder, IReadOnlyList<SensorRow>? reportRows = null)
+    {
+        var rows = reportRows ?? catalog.ForMix(mix);
+        int pages = Math.Max(1, (rows.Count + capacity - 1) / capacity);
+        int page = editingOrder ? current.Position / capacity : Math.Min(current.Position, pages - 1);
+        if (!editingOrder)
+            current.Position = page;
+        int start = page * capacity;
+        var lines = rows.Skip(start).Take(capacity).Select((row, index) =>
+            ReadingLine(row, SensorLabel(row, includeDevice: true), !editingOrder) with
+            {
+                Selected = editingOrder && start + index == current.Position,
+                Picked = editingOrder && current.PickedRow is not null && start + index == current.Position
+            }).ToArray();
+        var order = mix.Sensors.Count > 1 && current.PickedRow is null
+            ? new SensorOrderPage(mix.Id, start, page, pages) : null;
+        if (editingOrder && notice.Length == 0)
+            label = current.PickedRow is null ? "Select to move" : "Select to place";
+        return new(editingOrder ? "Reorder" : mix.Title, lines.Length == 0 ? [new("No sensors reported")] : lines,
+            pages > 1 ? $"{page + 1} / {pages}" : "", label,
+            AccessibleTitle: editingOrder ? $"Reorder {mix.Title}" : mix.Title, Selectable: editingOrder,
+            Mode: editingOrder ? null : Mode, Order: order);
+    }
+
+    private ScreenLine ReadingLine(SensorRow row, string label, bool unitToggle = true)
+    {
+        string reading = catalog.ValueFor(row, Mode, capacityInMegabytes.Contains(row.Id));
+        return new(label, reading, row.Lamps, FullName(row),
+            CapacitySensorId: unitToggle && row.Unit == ReadingUnit.GiB && reading != "—" ? row.Id : null);
     }
 
     private IReadOnlyList<Choice> Choices() => current.Kind switch
@@ -254,10 +315,13 @@ internal sealed class ReportNavigation
     {
         if (editing is not Mix mix)
             return [];
-        return catalog.Available.Select(row => new Choice(
-                new(SensorLabel(row, includeDevice: true), Description: FullName(row), Checked: mix.Sensors.Contains(row.Id)),
-                () => ToggleSensor(mix, row.Id)))
-            .Prepend(new(new("Save group", $"{mix.Sensors.Count}"), () => SaveMix(mix))).ToArray();
+        var entries = new List<Choice> { new(new("Save group", $"{mix.Sensors.Count}"), () => SaveMix(mix)) };
+        if (SavedMix(mix.Id) is { Sensors.Count: > 1 })
+            entries.Add(new(new("Reorder", Description: "Reorder saved sensors"), () => Navigate(ViewKind.ReorderMix)));
+        entries.AddRange(catalog.Available.Select(row => new Choice(
+                new(PickerLabel(row), Description: FullName(row), Checked: mix.Sensors.Contains(row.Id)),
+                () => ToggleSensor(mix, row.Id))));
+        return entries;
     }
 
     private static void ToggleSensor(Mix mix, string id)
@@ -277,11 +341,90 @@ internal sealed class ReportNavigation
 
     private void Step(int direction, int capacity)
     {
-        var count = current.Kind == ViewKind.Report
-            ? (ActiveReport().Rows.Count + capacity - 1) / capacity
-            : Choices().Count;
+        int count = current.Kind switch
+        {
+            ViewKind.Report => (ActiveReport().Rows.Count + capacity - 1) / capacity,
+            ViewKind.ReorderMix => ReorderMix()?.Sensors.Count ?? 0,
+            _ => Choices().Count
+        };
         if (count > 1)
             current.Position = Math.Clamp(current.Position + direction, 0, count - 1);
+    }
+
+    private Mix? SavedMix(string id) => Preferences.Mixes.Find(mix => mix.Id == id);
+
+    private Mix? ReorderMix() => editing is Mix mix ? SavedMix(mix.Id) : null;
+
+    private Mix? DraggableMix() => current.Kind switch
+    {
+        ViewKind.ReorderMix => ReorderMix(),
+        ViewKind.Report when (current.Report ?? Home()) is { Filter: null } report => SavedMix(report.Id),
+        _ => null
+    };
+
+    public void PageDuringDrag(string groupId, int steps, int capacity)
+    {
+        if (DraggableMix() is not Mix mix || mix.Id != groupId)
+            return;
+        if (current.Kind == ViewKind.ReorderMix)
+        {
+            int lastPage = (mix.Sensors.Count - 1) / capacity;
+            int page = Math.Clamp(current.Position / capacity + steps, 0, lastPage);
+            current.Position = page * capacity;
+        }
+        else
+            Step(steps, capacity);
+    }
+
+    public void DropSensor(string groupId, int from, int to)
+    {
+        if (current.PickedRow is null && DraggableMix() is Mix mix && mix.Id == groupId &&
+            (uint)from < mix.Sensors.Count && (uint)to < mix.Sensors.Count && from != to &&
+            SaveSensorOrder(mix, from, to) && current.Kind == ViewKind.ReorderMix)
+            current.Position = to;
+    }
+
+    private void SelectReorderRow()
+    {
+        if (ReorderMix() is not Mix mix || mix.Sensors.Count < 2)
+            return;
+        if (current.PickedRow is not int from)
+        {
+            current.PickedRow = current.Position;
+            return;
+        }
+        if (from == current.Position || SaveSensorOrder(mix, from, current.Position))
+            current.PickedRow = null;
+    }
+
+    private bool SaveSensorOrder(Mix mix, int from, int to)
+    {
+        var reordered = WithMovedSensor(mix, from, to);
+        if (!PersistMix(reordered))
+            return false;
+
+        if (editing is Mix draft && draft.Id == mix.Id)
+        {
+            // Apply the order to shared sensors while retaining pending additions and removals.
+            var savedIds = mix.Sensors.ToHashSet();
+            var draftIds = draft.Sensors.ToHashSet();
+            using var shared = reordered.Sensors.Where(draftIds.Contains).GetEnumerator();
+            editing = draft with
+            {
+                Sensors = draft.Sensors.Select(id => savedIds.Contains(id) && shared.MoveNext() ? shared.Current : id).ToList()
+            };
+        }
+        notice = "Order saved";
+        return true;
+    }
+
+    private static Mix WithMovedSensor(Mix mix, int from, int to)
+    {
+        var sensors = new List<string>(mix.Sensors);
+        var id = sensors[from];
+        sensors.RemoveAt(from);
+        sensors.Insert(to, id);
+        return mix with { Sensors = sensors };
     }
 
     private void StartEdit(Mix? mix)
@@ -300,6 +443,15 @@ internal sealed class ReportNavigation
             return;
         }
 
+        if (!PersistMix(mix))
+            return;
+        editing = null;
+        history.Clear();
+        current = new(ViewKind.Report, new(mix.Id, mix.Title));
+    }
+
+    private bool PersistMix(Mix mix)
+    {
         int index = Preferences.Mixes.FindIndex(existing => existing.Id == mix.Id);
         var previous = index >= 0 ? Preferences.Mixes[index] : null;
         if (index < 0)
@@ -313,11 +465,9 @@ internal sealed class ReportNavigation
             else if (previous is not null)
                 Preferences.Mixes[index] = previous;
             notice = "Settings could not be saved";
-            return;
+            return false;
         }
-        editing = null;
-        history.Clear();
-        current = new(ViewKind.Report, new(mix.Id, mix.Title));
+        return true;
     }
 
     private void SetHome(Mix mix)
@@ -387,6 +537,11 @@ internal sealed class ReportNavigation
             return;
         if (history.Count == 16)
             history.RemoveAt(0);
+        if (current.PickedRow is int picked)
+        {
+            current.Position = picked;
+            current.PickedRow = null;
+        }
         history.Add(current);
         current = new(kind, report);
     }
@@ -400,13 +555,16 @@ internal sealed class ReportNavigation
 
     private static string SensorLabel(SensorRow row, bool includeDevice)
     {
-        if (IsDedicatedVram(row))
+        if (row.Device.Signal == Signal.Gpu && row.Label == "VRAM used")
             return "VRAM";
+        if (row.Device.Signal == Signal.Gpu && row.Label == "Memory load")
+            return "VRAM %";
 
         string label = row.Caption ?? (row.Label switch
         {
             "Temperature" => "Temp", "Package power" => "Pkg", "Board power" => "Power",
             "Usage" when row.Device.Signal == Signal.Ram => "Used %",
+            "Memory load" when row.Device.Signal == Signal.Integrated => "VRAM %",
             "Download" => "Down", "Upload" => "Up",
             "Effective clock" => "Eff CLK", "Core clock" => "Core CLK", "VRAM clock" => "VRAM CLK",
             "Core voltage" => "Core V", "SoC voltage" => "SoC V",
@@ -417,7 +575,16 @@ internal sealed class ReportNavigation
         return includeDevice ? $"{row.Device.Lamp} {label}" : label;
     }
 
-    private static bool IsDedicatedVram(SensorRow row) => row.Device.Signal == Signal.Gpu && row.Label == "VRAM used";
+    private static string PickerLabel(SensorRow row) => (row.Device.Signal, row.Label) switch
+    {
+        (Signal.Ram, "Used") => "RAM (GiB)",
+        (Signal.Ram, "Usage") => "RAM (%)",
+        (Signal.Gpu, "VRAM used") => "VRAM (GiB)",
+        (Signal.Gpu, "Memory load") => "VRAM (%)",
+        (Signal.Integrated, "VRAM used") => "iGPU VRAM (GiB)",
+        (Signal.Integrated, "Memory load") => "iGPU VRAM (%)",
+        _ => SensorLabel(row, includeDevice: true)
+    };
 
     private static string FullName(SensorRow row) =>
         row.Hardware.Length == 0 ? $"{row.Device.Title} {row.Label}" :

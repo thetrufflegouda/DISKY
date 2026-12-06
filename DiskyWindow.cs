@@ -56,6 +56,17 @@ internal sealed class DiskyWindow : Form, IMessageFilter
             navigation.SelectVisible(row, display.Capacity);
             RefreshControls();
         };
+        display.SensorDropped += (group, from, to) =>
+        {
+            navigation.DropSensor(group, from, to);
+            RefreshPage();
+        };
+        display.CapacityUnitClicked += id =>
+        {
+            navigation.ToggleCapacityUnit(id);
+            RefreshPage();
+        };
+        display.DragPageRequested += (group, step) => PageDuringDrag(group, step);
         display.PagerClicked += (_, _) => Activate(PanelAction.Down);
         display.MixNameChanged += name =>
         {
@@ -311,10 +322,21 @@ internal sealed class DiskyWindow : Form, IMessageFilter
         remainingWheelDelta %= wheelStep;
         if (steps != 0)
         {
-            navigation.Scroll(steps, display.Capacity);
-            RefreshPage();
+            if (display.DraggingGroup is string group)
+                PageDuringDrag(group, steps);
+            else
+            {
+                navigation.Scroll(steps, display.Capacity);
+                RefreshPage();
+            }
         }
         return true;
+    }
+
+    private void PageDuringDrag(string group, int steps)
+    {
+        navigation.PageDuringDrag(group, steps, display.Capacity);
+        RefreshPage();
     }
 
     private void PlayDetent()

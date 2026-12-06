@@ -6,10 +6,14 @@ using System.Text;
 namespace Disky;
 
 internal sealed record ScreenLine(string Label, string Value = "", Signal Lamps = Signal.None,
-    string? Description = null, bool Selected = false, bool? Checked = null);
+    string? Description = null, bool Selected = false, bool? Checked = null, bool Picked = false,
+    string? CapacitySensorId = null);
+
+internal sealed record SensorOrderPage(string GroupId, int Start, int Page, int Pages);
 
 internal sealed record ScreenPage(string Title, IReadOnlyList<ScreenLine> Lines, string Footer = "", string Notice = "",
-    string? AccessibleTitle = null, bool Selectable = false, ValueMode? Mode = null, string? MixName = null);
+    string? AccessibleTitle = null, bool Selectable = false, ValueMode? Mode = null, string? MixName = null,
+    SensorOrderPage? Order = null);
 
 internal sealed class GlassDisplay : Control
 {
@@ -21,6 +25,10 @@ internal sealed class GlassDisplay : Control
     private Action<Graphics>? backing;
     private Bitmap? emission;
     private readonly List<RectangleF> entryTargets = [];
+    private readonly System.Windows.Forms.Timer dragPaging = new() { Interval = 550 };
+    private (string GroupId, int Index, Rectangle Threshold)? dragStart;
+    private Point dragPoint;
+    private bool dragging;
     private RectangleF pagerTarget;
     private ScreenPage page = new("", []);
     internal ScreenPage ReviewPage => page;
@@ -30,10 +38,14 @@ internal sealed class GlassDisplay : Control
     public int Capacity => ColumnCount * LinesPerColumn;
     public event EventHandler? CapacityChanged;
     public event Action<int>? EntryClicked;
+    public event Action<string>? CapacityUnitClicked;
+    public event Action<string, int, int>? SensorDropped;
+    public event Action<string, int>? DragPageRequested;
     public event Action<string>? MixNameChanged;
     public event EventHandler? PagerClicked;
 
     internal bool TypingMixName => nameInput.Visible && nameInput.Focused;
+    public string? DraggingGroup => dragging ? dragStart?.GroupId : null;
 
     public GlassDisplay(InstrumentKey speaker)
     {
@@ -56,6 +68,13 @@ internal sealed class GlassDisplay : Control
         };
         Controls.Add(nameInput);
         Controls.Add(speaker);
+        dragPaging.Tick += (_, _) =>
+        {
+            int step = DragPageDirection();
+            if (step != 0 && DraggingGroup is string group)
+                DragPageRequested?.Invoke(group, step);
+            UpdateDragPaging();
+        };
         speaker.PaintGlass = PaintSpeakerBacking;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         BackColor = Color.FromArgb(11, 19, 9);
@@ -102,13 +121,16 @@ internal sealed class GlassDisplay : Control
     {
         if (page.Title == next.Title && page.Footer == next.Footer && page.Notice == next.Notice &&
             page.AccessibleTitle == next.AccessibleTitle && page.Selectable == next.Selectable &&
-            page.Mode == next.Mode && page.MixName == next.MixName && page.Lines.SequenceEqual(next.Lines))
+            page.Mode == next.Mode && page.MixName == next.MixName && page.Order == next.Order &&
+            page.Lines.SequenceEqual(next.Lines))
             return;
         bool openedName = page.MixName is null && next.MixName is not null;
+        if (dragStart is { } origin && origin.GroupId != next.Order?.GroupId)
+            CancelDrag();
         page = next;
         SyncNameInput(openedName);
         AccessibleDescription = string.Join(". ", new[] { page.AccessibleTitle ?? page.Title, page.Mode?.ToString(), page.Notice, page.Footer }
-            .Concat(page.Lines.Select(line => $"{line.Description ?? line.Label} {line.Value}")));
+            .Concat(page.Lines.Select(line => $"{(line.Picked ? "Moving " : "")}{line.Description ?? line.Label} {line.Value}")));
         Regenerate();
     }
 
@@ -122,8 +144,31 @@ internal sealed class GlassDisplay : Control
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
+        if (dragStart is { } origin && (dragging || !origin.Threshold.Contains(e.Location)))
+        {
+            bool started = !dragging;
+            int previous = dragging ? EntryAt(dragPoint) : -1;
+            dragging = true;
+            dragPoint = e.Location;
+            UpdateDragPaging();
+            if (started || previous != EntryAt(dragPoint))
+                Invalidate();
+        }
         UpdatePointer(e.Location);
         base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        int entry = EntryAt(e.Location);
+        if (e.Button != MouseButtons.Left || page.Order is not { } order || entry < 0)
+            return;
+
+        var size = SystemInformation.DragSize;
+        var threshold = new Rectangle(e.X - size.Width / 2, e.Y - size.Height / 2, size.Width, size.Height);
+        dragStart = (order.GroupId, order.Start + entry, threshold);
+        Capture = true;
     }
 
     protected override void OnMouseLeave(EventArgs e)
@@ -132,18 +177,68 @@ internal sealed class GlassDisplay : Control
         base.OnMouseLeave(e);
     }
 
-    protected override void OnMouseClick(MouseEventArgs e)
+    protected override void OnMouseUp(MouseEventArgs e)
     {
         if (e.Button == MouseButtons.Left)
-            ActivateAt(e.Location);
-        base.OnMouseClick(e);
+        {
+            if (dragging && dragStart is { } origin)
+            {
+                int target = EntryAt(e.Location);
+                var order = page.Order;
+                CancelDrag();
+                if (order is not null && target >= 0)
+                    SensorDropped?.Invoke(origin.GroupId, origin.Index, order.Start + target);
+            }
+            else if (ClientRectangle.Contains(e.Location))
+                ActivateAt(e.Location);
+        }
+        base.OnMouseUp(e);
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        if (!Capture)
+            CancelDrag();
+        base.OnMouseCaptureChanged(e);
+    }
+
+    private void CancelDrag()
+    {
+        if (dragStart is null)
+            return;
+        dragStart = null;
+        dragging = false;
+        dragPaging.Stop();
+        if (Capture)
+            Capture = false;
+        UpdatePointer(PointToClient(MousePosition));
+        Invalidate();
+    }
+
+    private int DragPageDirection()
+    {
+        if (!dragging || page.Order is not { } order || !ClientRectangle.Contains(dragPoint))
+            return 0;
+        if (order.Page > 0 && dragPoint.Y < 42 * scale)
+            return -1;
+        return order.Page + 1 < order.Pages && dragPoint.Y >= Height - 18 * scale ? 1 : 0;
+    }
+
+    private void UpdateDragPaging()
+    {
+        if (DragPageDirection() != 0)
+            dragPaging.Start();
+        else
+            dragPaging.Stop();
     }
 
     internal void ActivateAt(Point point)
     {
         int entry = EntryAt(point);
-        if (entry >= 0)
+        if (entry >= 0 && page.Selectable)
             EntryClicked?.Invoke(entry);
+        else if (entry >= 0 && page.Lines[entry].CapacitySensorId is string id)
+            CapacityUnitClicked?.Invoke(id);
         else if (pagerTarget.Contains(point))
             PagerClicked?.Invoke(this, EventArgs.Empty);
     }
@@ -152,7 +247,10 @@ internal sealed class GlassDisplay : Control
 
     private void UpdatePointer(Point point)
     {
-        Cursor = EntryAt(point) >= 0 || pagerTarget.Contains(point) ? Cursors.Hand : Cursors.Default;
+        int entry = EntryAt(point);
+        bool interactive = entry >= 0 && (page.Selectable || page.Order is not null || page.Lines[entry].CapacitySensorId is not null);
+        Cursor = dragging ? Cursors.SizeNS :
+            interactive || pagerTarget.Contains(point) ? Cursors.Hand : Cursors.Default;
     }
 
     private void PlaceControls()
@@ -206,6 +304,7 @@ internal sealed class GlassDisplay : Control
         }
         if (IsHandleCreated)
             UpdatePointer(PointToClient(MousePosition));
+        UpdateDragPaging();
         Invalidate();
         speaker.Invalidate();
     }
@@ -215,6 +314,7 @@ internal sealed class GlassDisplay : Control
         base.Dispose(disposing);
         if (disposing)
         {
+            dragPaging.Dispose();
             emission?.Dispose();
             nameFont.Dispose();
             type.Dispose();
@@ -233,6 +333,26 @@ internal sealed class GlassDisplay : Control
             e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
             e.Graphics.DrawImage(emission, ClientRectangle, 0, 0, emission.Width, emission.Height, GraphicsUnit.Pixel);
         }
+        PaintDragCue(e.Graphics);
+    }
+
+    private void PaintDragCue(Graphics graphics)
+    {
+        if (!dragging || dragStart is not { } origin || page.Order is not { } order)
+            return;
+        int from = origin.Index - order.Start;
+        if ((uint)from < entryTargets.Count)
+        {
+            using var shade = new SolidBrush(Color.FromArgb(100, 10, 20, 8));
+            graphics.FillRectangle(shade, entryTargets[from]);
+        }
+        int to = EntryAt(dragPoint);
+        if (to < 0 || to == from)
+            return;
+        var target = entryTargets[to];
+        float y = order.Start + to > origin.Index ? target.Bottom : target.Top;
+        using var marker = new Pen(Color.FromArgb(226, 236, 156), Math.Max(2, scale * 1.5f));
+        graphics.DrawLine(marker, target.Left, y, target.Right, y);
     }
 
     private void DrawEmission(Graphics graphics)
@@ -275,8 +395,7 @@ internal sealed class GlassDisplay : Control
             float x = inset + i / perColumn * (columnWidth + gutter);
             float y = first + i % perColumn * rowHeight;
             var bounds = new RectangleF(x, y, columnWidth, rowHeight);
-            if (page.Selectable)
-                entryTargets.Add(RectangleF.Inflate(bounds, 4 * s, -1 * s));
+            entryTargets.Add(RectangleF.Inflate(bounds, 4 * s, -1 * s));
             // Transform the whole row to keep glyphs crisp.
             var state = graphics.Save();
             var edge = Math.Abs((2 * (y + rowHeight / 2) / Height) - 1);
@@ -330,8 +449,8 @@ internal sealed class GlassDisplay : Control
         if (row.Selected)
         {
             var panel = RectangleF.Inflate(bounds, 4 * s, -2 * s);
-            using var highlighted = new SolidBrush(Color.FromArgb(105, 65, 107, 30));
-            using var cursor = new SolidBrush(valueColor);
+            using var highlighted = new SolidBrush(row.Picked ? Color.FromArgb(145, 111, 99, 25) : Color.FromArgb(105, 65, 107, 30));
+            using var cursor = new SolidBrush(row.Picked ? Color.FromArgb(226, 236, 156) : valueColor);
             graphics.FillRectangle(highlighted, panel);
             graphics.FillRectangle(cursor, panel.X, panel.Y, 2 * s, panel.Height);
         }
@@ -343,6 +462,11 @@ internal sealed class GlassDisplay : Control
         bool composite = row.Value.Contains(" / ", StringComparison.Ordinal);
         float valueSize = row.Lamps == Signal.None ? 12 * s : (composite ? 14 * s : 18 * s);
         float valueWidth = Measure(graphics, value, valueSize);
+        if (row.CapacitySensorId is not null && valueWidth > bounds.Width - 2 * s)
+        {
+            valueSize *= (bounds.Width - 2 * s) / valueWidth;
+            valueWidth = Measure(graphics, value, valueSize);
+        }
         bool stacked = value.Length > 0 &&
             (composite || Measure(graphics, label, labelSize) + valueWidth + 8 * s > bounds.Width);
 

@@ -3,11 +3,15 @@ using System.Text.Json.Serialization;
 
 namespace Disky;
 
+internal enum ReadingUnit { Native, Percent, GiB }
+
 internal sealed record Metric(string Label, string Value,
     [property: JsonIgnore] double? Observed = null,
     [property: JsonIgnore] Metric[]? Components = null,
     [property: JsonIgnore] SensorType? SourceType = null,
-    [property: JsonIgnore] string? Caption = null);
+    [property: JsonIgnore] string? Caption = null,
+    [property: JsonIgnore] ReadingUnit Unit = ReadingUnit.Native,
+    [property: JsonIgnore] double? TotalGiB = null);
 internal sealed record Section(string Title, string Subtitle, List<Metric> Metrics, int Column);
 
 internal static class DashboardData
@@ -20,7 +24,14 @@ internal static class DashboardData
         {
             var sensor = new DeviceReadings(cpu);
             var metrics = new List<Metric>();
-            Add(metrics, "Temperature", sensor.Take(SensorType.Temperature, "Core (Tctl/Tdie)", "CPU Package", "Core (Tdie)", "Core (Tctl)"), "0", "°C");
+            var temperature = sensor.Take(SensorType.Temperature, "Core (Tctl/Tdie)", "CPU Package", "Core (Tdie)", "Core (Tctl)");
+            var effectiveClock = sensor.Take(SensorType.Clock, "Cores (Average Effective)") / 1000;
+            var packagePower = sensor.Take(SensorType.Power, "Package", "CPU Package");
+            // Failed Ryzen low-level reads can turn all three measurements into zero.
+            if (cpu.Name.StartsWith("AMD Ryzen", StringComparison.OrdinalIgnoreCase) &&
+                temperature == 0 && effectiveClock == 0 && packagePower == 0)
+                temperature = effectiveClock = packagePower = null;
+            Add(metrics, "Temperature", temperature, "0", "°C");
             var ccd1 = sensor.Find(SensorType.Temperature, "CCD1 (Tdie)");
             var ccd2 = sensor.Find(SensorType.Temperature, "CCD2 (Tdie)");
             if (ccd1 is not null && ccd2 is not null)
@@ -31,8 +42,8 @@ internal static class DashboardData
                     [Reading("CCD 1", ccd1.Value, "0", "°C"), Reading("CCD 2", ccd2.Value, "0", "°C")]));
             }
             Add(metrics, "Usage", sensor.Take(SensorType.Load, "CPU Total"), "0.0", "%");
-            Add(metrics, "Effective clock", sensor.Take(SensorType.Clock, "Cores (Average Effective)") / 1000, "0.00", "GHz");
-            Add(metrics, "Package power", sensor.Take(SensorType.Power, "Package", "CPU Package"), "0.0", "W");
+            Add(metrics, "Effective clock", effectiveClock, "0.00", "GHz");
+            Add(metrics, "Package power", packagePower, "0.0", "W");
             AddIfPresent(metrics, "PPT draw", sensor.Take(SensorType.Power, "CPU PPT"), "0.0", "W");
             AddIfPresent(metrics, "PPT limit", sensor.Take(SensorType.Power, "PPT Limit", "PPT Max"), "0", "W");
             AddIfPresent(metrics, "PPT limit used", sensor.Take(SensorType.Load, "PPT Limit", "PPT"), "0.0", "%");
@@ -50,8 +61,8 @@ internal static class DashboardData
             var used = sensor.Take(SensorType.Data, "Memory Used");
             var available = sensor.Take(SensorType.Data, "Memory Available");
             var usage = sensor.Take(SensorType.Load, "Memory");
-            if (used is double u && available is double a)
-                ram.Add(new("Used", $"{u:0.0} / {u + a:0.0} GiB", u));
+            if (used is double u)
+                ram.Add(Capacity("Used", u, available is double a ? u + a : null));
             AddIfPresent(ram, "Usage", usage, "0.0", "%");
             AddIfPresent(ram, "Memory free", available, "0.0", "GiB");
         }
@@ -128,7 +139,9 @@ internal static class DashboardData
             {
                 sensor.Use(used);
                 sensor.Use(total);
-                metrics.Add(new("VRAM used", $"{used.Value / 1024:0.0} / {total.Value / 1024:0.0} GiB · {100 * used.Value / total.Value:0}%", used.Value / 1024));
+                metrics.Add(Capacity("VRAM used", used.Value / 1024, total.Value / 1024));
+                var usePercent = sensor.Take(SensorType.Load, "GPU Memory") ?? 100 * used.Value / total.Value;
+                metrics.Add(Percent("Memory load", usePercent));
             }
             AddIfPresent(metrics, "VRAM clock", sensor.Take(SensorType.Clock, "GPU Memory") / 1000, "0.00", "GHz");
             AddTelemetry(metrics, sensor.Remaining.Where(reading => !reading.Name.StartsWith("D3D ", StringComparison.Ordinal) ||
@@ -139,7 +152,7 @@ internal static class DashboardData
         var storage = new List<Metric>();
         foreach (var volume in snapshot.Volumes.OrderBy(volume => volume.Letter))
         {
-            storage.Add(new($"{volume.Letter} free", $"{volume.Free:0} / {volume.Capacity:0} GiB", volume.Free));
+            storage.Add(Capacity($"{volume.Letter} free", volume.Free, volume.Capacity, "0"));
             storage.Add(new($"{volume.Letter} read / write",
                 $"{Format(volume.Read, "0.0")} / {Format(volume.Write, "0.0")} MiB/s", Components:
                 [Reading($"{volume.Letter} read", volume.Read, "0.0", "MiB/s"),
@@ -257,8 +270,20 @@ internal static class DashboardData
     }
 
     private static string Format(double? value, string format) => value?.ToString(format) ?? "—";
+    internal static Metric Capacity(string label, double value, double? total = null, string format = "0.0") =>
+        total is double size
+            ? new(label, $"{Format(value, format)} / {Format(size, format)} GiB", value, Unit: ReadingUnit.GiB, TotalGiB: size)
+            : Reading(label, value, format, "GiB");
+
+    internal static Metric Percent(string label, double value) => Reading(label, value, "0.0", "%");
+
     private static Metric Reading(string label, double? value, string format, string unit) =>
-        new(label, value.HasValue ? $"{Format(value, format)} {unit}" : "—", value);
+        new(label, value.HasValue ? $"{Format(value, format)} {unit}" : "—", value, Unit: unit switch
+        {
+            "%" => ReadingUnit.Percent,
+            "GiB" => ReadingUnit.GiB,
+            _ => ReadingUnit.Native
+        });
 
     private static void Add(List<Metric> list, string label, double? value, string format, string unit) =>
         list.Add(Reading(label, value, format, unit));
